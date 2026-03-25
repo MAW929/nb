@@ -86,9 +86,12 @@ export class InputManager {
     const moveX = d - a
 
     const jumpPressed = this.consumePressed('Space')
-    const passPressed = this.consumePressed('KeyE')
-    const pickupPressed = this.consumePressed('KeyF')
-    const throwPressed = this.consumePressed('Mouse0') || this.consumePressed('KeyQ')
+    // Context-sensitive actions:
+    // U = pass (offense) / pickup sun (defense)
+    // I = shoot (offense) / throw sun (defense)
+    const passPressed = this.consumePressed('KeyU')
+    const pickupPressed = false
+    const throwPressed = this.consumePressed('KeyI')
 
     const lookYawDelta = this.lookYawDelta
     const lookPitchDelta = this.lookPitchDelta

@@ -11,6 +11,8 @@ type Player = {
   isHuman: boolean
   yaw: number
   pitch: number
+  basisForward: THREE.Vector3
+  basisRight: THREE.Vector3
   surfacePos: THREE.Vector3 // position on ellipsoid surface
   vel: THREE.Vector3
   mesh: THREE.Object3D
@@ -52,11 +54,14 @@ export class NullballGame implements GamePublicApi {
   private modelAlien: THREE.Object3D | null = null
   private modelAstronautA: THREE.Object3D | null = null
   private modelAstronautB: THREE.Object3D | null = null
-  private modelPlanet: THREE.Object3D | null = null
 
   private arenaGroup: THREE.Group | null = null
   private particlePoints: THREE.Points | null = null
   private planetLight: THREE.PointLight | null = null
+  private teamTextureA: THREE.CanvasTexture | null = null
+  private teamTextureB: THREE.CanvasTexture | null = null
+  private ballTexture: THREE.CanvasTexture | null = null
+  private sunTexture: THREE.CanvasTexture | null = null
 
   // Rapier physics
   private rapierWorld: RAPIER.World | null = null
@@ -67,12 +72,30 @@ export class NullballGame implements GamePublicApi {
   private paused = false
   private initialized = false
   private controlledPlayerId = 0
+  private controlledLane: 0 | 1 | 2 = 1
 
   private players: Player[] = []
   private planet!: Planet
   private suns: SunItem[] = []
   private nextSunId = 1
   private sunSpawnAt = 0
+  private pendingPassTargetId: number | null = null
+  private pendingPassTimeSec = 0
+  private activeShot:
+    | {
+        team: TeamId
+        target: THREE.Object3D
+        power: number
+        willScore: boolean
+        orbitTimeSec: number
+        orbitDurationSec: number
+        orbitAngle: number
+        orbitRadius: number
+        orbitDir: number
+      }
+    | null = null
+  private cameraTarget = new THREE.Vector3()
+  private formationStabilizeSec = 0
 
   private running = true
   private timeLeftSec: number
@@ -80,7 +103,7 @@ export class NullballGame implements GamePublicApi {
   private possessionTeam: TeamId | null = null
   private possessionGauge01 = 0
   private message: string | null =
-    'Click to lock mouse. WASD move. E pass/shoot. F pick up SUN. Q (or click) throw SUN. Walk into planet to pick it up.'
+    'Click to lock mouse. WASD move. U pass/pickup SUN. I shoot/throw SUN.'
 
   private goalA!: THREE.Object3D
   private goalB!: THREE.Object3D
@@ -97,8 +120,8 @@ export class NullballGame implements GamePublicApi {
       passRange: 8,
       passCooldownSec: 0.35,
       destabilizeHoldSec: 6.5,
-      gaugeBuildPerSec: 0.18,
-      gaugeDecayPerSec: 0.08,
+      gaugeBuildPerSec: 0.05,
+      gaugeDecayPerSec: 0.03,
       sunSpawnIntervalSec: 3.0,
       sunMaxCount: 5,
       ...config,
@@ -131,7 +154,8 @@ export class NullballGame implements GamePublicApi {
 
     // Physics init is async for Rapier; start game once ready.
     RAPIER.init().then(() => {
-      this.rapierWorld = new RAPIER.World({ x: 0, y: 0, z: 0 }) // no global gravity; we apply custom impulses if needed
+      // Use real gravity so loose-ball rebounds/falls feel natural.
+      this.rapierWorld = new RAPIER.World({ x: 0, y: -14.5, z: 0 })
       this.buildArenaPhysics()
       this.loadModels().then(() => {
         this.spawnEntities()
@@ -188,6 +212,12 @@ export class NullballGame implements GamePublicApi {
       const p = this.players[i]
       p.vel.set(0, 0, 0)
       p.surfacePos.copy(this.spawnPointOnFloor(p.team, i % 3))
+      {
+        const nP = this.arenaNormalAt(p.surfacePos)
+        const worldFwd = new THREE.Vector3(0, 0, -1)
+        p.basisForward = this.safeTangent(worldFwd.sub(nP.clone().multiplyScalar(worldFwd.dot(nP))))
+        p.basisRight = this.safeTangent(new THREE.Vector3().crossVectors(p.basisForward, nP))
+      }
       p.isJumping = false
       p.jumpTime = 0
       p.jumpHeight = 0
@@ -197,11 +227,14 @@ export class NullballGame implements GamePublicApi {
     this.planet.holderId = human.id
     this.planet.heldForSec = 0
     this.planet.vel.set(0, 0, 0)
-    this.planet.mesh.position.copy(human.surfacePos).addScaledVector(n, 1.2)
+    this.planet.mesh.position.copy(human.surfacePos).addScaledVector(n, 2.2)
     this.possessionTeam = human.team
     this.suns.forEach((s) => (s.alive = false))
     this.suns = []
     this.sunSpawnAt = 0
+    this.pendingPassTargetId = null
+    this.pendingPassTimeSec = 0
+    this.activeShot = null
   }
 
   getHudState(): HudState {
@@ -223,7 +256,9 @@ export class NullballGame implements GamePublicApi {
       possessionTeam: this.possessionTeam,
       possessionGauge01: this.possessionGauge01,
       destabilizeLeftSec:
-        this.planet.holderId === null ? null : Math.max(0, this.config.destabilizeHoldSec - this.planet.heldForSec),
+        this.planet.holderId === null
+          ? null
+          : Math.max(0, this.config.destabilizeHoldSec - this.planet.heldForSec),
       message: this.message,
     }
   }
@@ -346,6 +381,52 @@ export class NullballGame implements GamePublicApi {
     return new THREE.Points(geo, mat)
   }
 
+  private makeStripedTexture(c1: string, c2: string) {
+    const size = 128
+    const canvas = document.createElement('canvas')
+    canvas.width = size
+    canvas.height = size
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.fillStyle = c1
+    ctx.fillRect(0, 0, size, size)
+    ctx.fillStyle = c2
+    for (let y = -size; y < size * 2; y += 18) {
+      ctx.fillRect(0, y, size, 8)
+    }
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.colorSpace = THREE.SRGBColorSpace
+    tex.wrapS = THREE.RepeatWrapping
+    tex.wrapT = THREE.RepeatWrapping
+    tex.repeat.set(2, 2)
+    return tex
+  }
+
+  private makeDotsTexture(base: string, dot: string) {
+    const size = 128
+    const canvas = document.createElement('canvas')
+    canvas.width = size
+    canvas.height = size
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.fillStyle = base
+    ctx.fillRect(0, 0, size, size)
+    ctx.fillStyle = dot
+    for (let y = 12; y < size; y += 24) {
+      for (let x = 12; x < size; x += 24) {
+        ctx.beginPath()
+        ctx.arc(x, y, 4.5, 0, Math.PI * 2)
+        ctx.fill()
+      }
+    }
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.colorSpace = THREE.SRGBColorSpace
+    tex.wrapS = THREE.RepeatWrapping
+    tex.wrapT = THREE.RepeatWrapping
+    tex.repeat.set(2, 2)
+    return tex
+  }
+
   private applyCosmicSkybox() {
     // Procedural “cosmic” background so the game isn’t pitch black.
     const size = 1024
@@ -425,16 +506,14 @@ export class NullballGame implements GamePublicApi {
   }
 
   private async loadModels() {
-    const [alien, aA, aB, planet] = await Promise.all([
+    const [alien, aA, aB] = await Promise.all([
       this.loadGltf('/assets/models/alien.glb'),
       this.loadGltf('/assets/models/astronautA.glb'),
       this.loadGltf('/assets/models/astronautB.glb'),
-      this.loadGltf('/assets/models/planet.glb'),
     ])
     this.modelAlien = alien
     this.modelAstronautA = aA
     this.modelAstronautB = aB
-    this.modelPlanet = planet
   }
 
   private loadGltf(url: string) {
@@ -466,12 +545,17 @@ export class NullballGame implements GamePublicApi {
   }
 
   private spawnEntities() {
+    this.teamTextureA = this.makeStripedTexture('#7cd8ff', '#1f8fff')
+    this.teamTextureB = this.makeStripedTexture('#ffd28a', '#ff7a1f')
+    this.ballTexture = this.makeDotsTexture('#7eff9a', '#1dbf53')
+    this.sunTexture = this.makeDotsTexture('#ffe28a', '#ff9800')
+
     // Players
     const mkPlayer = (id: number, team: TeamId, isHuman: boolean, angle: number): Player => {
       const base =
         team === 0
-          ? (this.modelAstronautA ?? this.modelAlien)
-          : (this.modelAstronautB ?? this.modelAlien)
+          ? (this.modelAstronautA ?? this.modelAstronautB ?? this.modelAlien)
+          : (this.modelAlien ?? this.modelAstronautB ?? this.modelAstronautA)
       const mesh = (base ? base.clone(true) : new THREE.Mesh(new THREE.CapsuleGeometry(this.config.playerRadius, 1.05, 6, 12))) as THREE.Object3D
       mesh.scale.setScalar(1.15)
       mesh.traverse((obj) => {
@@ -479,30 +563,50 @@ export class NullballGame implements GamePublicApi {
         if (!('isMesh' in m) || !(m as any).isMesh) return
         const mat = (m as THREE.Mesh).material
         const tune = (material: THREE.Material) => {
-          const std = material as THREE.MeshStandardMaterial
+          const std = (material as THREE.MeshStandardMaterial).clone()
+          ;(m as THREE.Mesh).material = std
           if ('emissive' in std) {
-            std.emissive = new THREE.Color(team === 0 ? 0x2aa6ff : 0xff2aa6)
-            std.emissiveIntensity = 0.45
+            std.emissive = new THREE.Color(team === 0 ? 0x2aa6ff : 0xff6a00)
+            std.emissiveIntensity = 0.65
           }
           if ('color' in std) {
-            std.color = new THREE.Color(team === 0 ? 0x9fe0ff : 0xffb3de)
+            std.color = new THREE.Color(team === 0 ? 0x9fe0ff : 0xffd3a1)
           }
+          std.map = team === 0 ? this.teamTextureA : this.teamTextureB
+          std.needsUpdate = true
           if ('roughness' in std) std.roughness = 0.5
           if ('metalness' in std) std.metalness = 0.05
-          material.needsUpdate = true
         }
         if (Array.isArray(mat)) mat.forEach(tune)
         else if (mat) tune(mat)
       })
+      // Team marker ring for quick readability.
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(0.95, 0.06, 10, 24),
+        new THREE.MeshBasicMaterial({
+          color: team === 0 ? 0x32b8ff : 0xff8a1f,
+          transparent: true,
+          opacity: 0.9,
+        }),
+      )
+      ring.rotation.x = Math.PI / 2
+      ring.position.y = 1.9
+      mesh.add(ring)
       this.scene3.add(mesh)
 
       const pos = this.spawnPointOnFloor(team, id % 3)
+      const n = this.arenaNormalAt(pos)
+      const worldFwd = new THREE.Vector3(0, 0, -1)
+      const basisForward = this.safeTangent(worldFwd.sub(n.clone().multiplyScalar(worldFwd.dot(n))))
+      const basisRight = this.safeTangent(new THREE.Vector3().crossVectors(basisForward, n))
       return {
         id,
         team,
         isHuman,
         yaw: angle + Math.PI,
         pitch: 0,
+        basisForward,
+        basisRight,
         surfacePos: pos,
         vel: new THREE.Vector3(),
         mesh,
@@ -518,36 +622,32 @@ export class NullballGame implements GamePublicApi {
       mkPlayer(0, 0, true, 0.0),
       mkPlayer(1, 0, false, 1.8),
       mkPlayer(2, 0, false, -1.8),
-      mkPlayer(3, 1, false, Math.PI),
-      mkPlayer(4, 1, false, Math.PI + 1.6),
-      mkPlayer(5, 1, false, Math.PI - 1.6),
     ]
 
-    // Planet
-    const planetObj = (this.modelPlanet ? this.modelPlanet.clone(true) : new THREE.Mesh(new THREE.IcosahedronGeometry(0.55, 2))) as THREE.Object3D
-    planetObj.scale.setScalar(1.45)
-    const planetMesh = planetObj as unknown as THREE.Mesh
-    planetObj.traverse((obj) => {
-      const m = obj as THREE.Mesh
-      if (!('isMesh' in m) || !(m as any).isMesh) return
-      const mat = (m as THREE.Mesh).material
-      const tune = (material: THREE.Material) => {
-        const std = material as THREE.MeshStandardMaterial
-        if ('emissive' in std) {
-          std.emissive = new THREE.Color(0x3a66ff)
-          std.emissiveIntensity = 0.55
-        }
-        if ('color' in std) std.color = new THREE.Color(0xf7fbff)
-        if ('roughness' in std) std.roughness = 0.35
-        if ('metalness' in std) std.metalness = 0.0
-        material.needsUpdate = true
-      }
-      if (Array.isArray(mat)) mat.forEach(tune)
-      else if (mat) tune(mat)
-    })
+    // Planet (same size as suns but unique shape + green color)
+    const planetObj = new THREE.Group()
+    const core = new THREE.Mesh(
+      new THREE.SphereGeometry(0.46, 20, 12),
+      new THREE.MeshStandardMaterial({
+        color: 0x8cff9e,
+        emissive: 0x24d85b,
+        emissiveIntensity: 1.35,
+        metalness: 0.05,
+        roughness: 0.35,
+        map: this.ballTexture ?? undefined,
+      }),
+    )
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.72, 0.05, 10, 28),
+      new THREE.MeshBasicMaterial({ color: 0x29ff73, transparent: true, opacity: 0.9 }),
+    )
+    ring.rotation.x = Math.PI / 2.4
+    planetObj.add(core)
+    planetObj.add(ring)
+    const planetMesh = core as unknown as THREE.Mesh
     this.scene3.add(planetMesh)
     this.planet = { mesh: planetMesh, vel: new THREE.Vector3(), holderId: null, heldForSec: 0 }
-    this.planetLight = new THREE.PointLight(0x79a9ff, 26, 42)
+    this.planetLight = new THREE.PointLight(0x5cff8f, 36, 52)
     this.scene3.add(this.planetLight)
 
     if (!this.rapierWorld) return
@@ -555,20 +655,24 @@ export class NullballGame implements GamePublicApi {
     const rbDesc = RAPIER.RigidBodyDesc.dynamic()
       .setCanSleep(false)
       .setCcdEnabled(true)
-      .setLinearDamping(0.08)
-      .setAngularDamping(0.15)
+      .setLinearDamping(0.32)
+      .setAngularDamping(0.55)
     const body = this.rapierWorld.createRigidBody(rbDesc)
+    this.rapierWorld.createCollider(
+      RAPIER.ColliderDesc.ball(0.55).setRestitution(0.46).setFriction(0.62),
+      body,
+    )
     this.planetBody = body
     // Start with human holding the planet
     const human = this.players[0]
     const n = this.arenaNormalAt(human.surfacePos)
-    const startPos = new THREE.Vector3().copy(human.surfacePos).addScaledVector(n, 1.2)
+    const startPos = new THREE.Vector3().copy(human.surfacePos).addScaledVector(n, 2.2)
     this.planet.mesh.position.copy(startPos)
     this.planet.vel.set(0, 0, 0)
     this.planet.holderId = human.id
     this.planet.heldForSec = 0
     this.possessionTeam = human.team
-    this.message = 'Planet secured. Move with WASD, E to pass/shoot.'
+    this.message = 'Planet secured. Move with WASD, U to pass/pickup, I to shoot/throw.'
 
     // keep Rapier body in sync
     if (this.planetBody) {
@@ -611,14 +715,16 @@ export class NullballGame implements GamePublicApi {
 
     // possession gauge logic
     const holder = this.planet.holderId === null ? null : this.players[this.planet.holderId]
-    const newPossessionTeam: TeamId | null = holder ? holder.team : null
+    // Keep possession team sticky while ball is loose so passes don't zero gauge.
+    const newPossessionTeam: TeamId | null = holder ? holder.team : this.possessionTeam
     if (newPossessionTeam !== this.possessionTeam) {
       this.possessionTeam = newPossessionTeam
       this.possessionGauge01 = 0
     }
-    if (this.possessionTeam !== null) {
+    if (holder && this.possessionTeam !== null) {
       this.possessionGauge01 = clamp(this.possessionGauge01 + this.config.gaugeBuildPerSec * dt, 0, 1)
     } else {
+      // Slight decay while loose to keep pressure without wiping pass chains.
       this.possessionGauge01 = clamp(this.possessionGauge01 - this.config.gaugeDecayPerSec * dt, 0, 1)
     }
 
@@ -649,11 +755,9 @@ export class NullballGame implements GamePublicApi {
   private updatePlayers(dt: number) {
     const human = this.players[this.controlledPlayerId] ?? this.players[0]
     const input = this.input.snapshot()
-
-    // look
-    const lookSensitivity = 0.0022
-    human.yaw += input.lookYawDelta * lookSensitivity
-    human.pitch = clamp(human.pitch + input.lookPitchDelta * lookSensitivity, -1.1, 1.1)
+    if (this.formationStabilizeSec > 0) {
+      this.formationStabilizeSec = Math.max(0, this.formationStabilizeSec - dt)
+    }
 
     if (input.jumpPressed && !human.isJumping) {
       human.isJumping = true
@@ -664,11 +768,11 @@ export class NullballGame implements GamePublicApi {
     const move = new THREE.Vector3(input.moveX, 0, input.moveY)
     if (move.lengthSq() > 1e-6) move.normalize()
 
-    // build basis from yaw around "up" = surface normal
-    const n = this.arenaNormalAt(human.surfacePos)
-    const forward = new THREE.Vector3(0, 0, -1).applyAxisAngle(n, human.yaw).normalize()
-    const right = this.safeTangent(new THREE.Vector3().crossVectors(forward, n)).multiplyScalar(-1)
-    const fwdT = this.safeTangent(new THREE.Vector3().crossVectors(n, right))
+    // Floor-only controls: movement is always camera-relative on XZ.
+    const camForward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion)
+    camForward.y = 0
+    const fwdT = this.safeTangent(camForward)
+    const right = this.safeTangent(new THREE.Vector3().crossVectors(fwdT, new THREE.Vector3(0, 1, 0)))
 
     const desired = new THREE.Vector3()
       .addScaledVector(right, move.x)
@@ -684,27 +788,45 @@ export class NullballGame implements GamePublicApi {
     const now = performance.now() / 1000
     if (input.passPressed && now >= human.canPassAt) {
       human.canPassAt = now + this.config.passCooldownSec
-      this.tryPassOrShoot(human)
-    }
-
-    if (input.pickupPressed) {
-      this.tryPickupSun(human)
+      if (this.planet.holderId === human.id) {
+        this.passPlanet(human)
+      } else {
+        this.tryPickupSun(human)
+      }
     }
 
     if (input.throwPressed) {
-      this.tryThrowSun(human)
+      if (this.planet.holderId === human.id) {
+        const shotDir = fwdT.clone()
+        this.shootPlanet(human, shotDir)
+      } else {
+        this.tryThrowSun(human)
+      }
     }
 
-    // Simple AI: orbit toward ball / defend
-    for (const p of this.players) {
-      if (p.isHuman) continue
-      this.stepBot(p, dt)
+    // Offense practice AI: maintain lane formation unless ball is loose.
+    if (this.formationStabilizeSec > 0) {
+      for (const p of this.players) {
+        if (p.id === this.controlledPlayerId) continue
+        p.vel.x = damp(p.vel.x, 0, 10, dt)
+        p.vel.y = 0
+        p.vel.z = damp(p.vel.z, 0, 10, dt)
+      }
+    } else {
+      const laneTargets = this.computeOffenseLaneTargets()
+      for (const p of this.players) {
+        if (p.id === this.controlledPlayerId) continue
+        const t = laneTargets.get(p.id)
+        this.stepBot(p, dt, t ?? p.surfacePos)
+      }
     }
 
-    // integrate positions onto arena surface
+    // integrate positions on floor plane
     for (const p of this.players) {
       p.surfacePos.addScaledVector(p.vel, dt)
-      p.surfacePos.copy(this.projectToArenaSurface(p.surfacePos))
+      p.surfacePos.y = this.floorY()
+      p.surfacePos.x = clamp(p.surfacePos.x, -this.arenaHalf.x + 0.8, this.arenaHalf.x - 0.8)
+      p.surfacePos.z = clamp(p.surfacePos.z, -this.arenaHalf.z + 0.8, this.arenaHalf.z - 0.8)
       if (p.isJumping) {
         const duration = 0.6
         p.jumpTime += dt
@@ -724,43 +846,62 @@ export class NullballGame implements GamePublicApi {
     }
   }
 
-  private stepBot(p: Player, dt: number) {
-    const ballPos = this.planet.mesh.position
-    const to = new THREE.Vector3().subVectors(ballPos, p.surfacePos)
-
-    // tangent direction
-    const n = this.arenaNormalAt(p.surfacePos)
-    const tangent = to.sub(n.multiplyScalar(to.dot(n)))
-    const desired = tangent.lengthSq() > 1e-6 ? tangent.normalize().multiplyScalar(this.config.playerSpeed * 0.7) : tangent
-
-    p.vel.x = damp(p.vel.x, desired.x, 6.5, dt)
-    p.vel.y = damp(p.vel.y, desired.y, 6.5, dt)
-    p.vel.z = damp(p.vel.z, desired.z, 6.5, dt)
-
-    // If bot close to loose planet, pick it up
+  private stepBot(p: Player, dt: number, targetPos: THREE.Vector3) {
+    // If ball is loose, nearest player should go for it.
     if (this.planet.holderId === null) {
+      const ballPos = this.planet.mesh.position
+      // Add small role-based offset so bots don't stack/collide on same point.
+      const roleOffsetX = p.id % 2 === 0 ? -0.9 : 0.9
+      const targetX = ballPos.x + roleOffsetX
+      const toBall = new THREE.Vector3(targetX - p.surfacePos.x, 0, ballPos.z - p.surfacePos.z)
+      const desired = toBall.lengthSq() > 1e-6 ? toBall.normalize().multiplyScalar(this.config.playerSpeed * 0.85) : toBall
+      p.vel.x = damp(p.vel.x, desired.x, 7.5, dt)
+      p.vel.y = 0
+      p.vel.z = damp(p.vel.z, desired.z, 7.5, dt)
+
       const d = p.surfacePos.distanceTo(this.planet.mesh.position)
       if (d < 1.5) this.pickupPlanet(p)
+      return
     }
+
+    // Otherwise, hold formation.
+    const to = new THREE.Vector3(targetPos.x - p.surfacePos.x, 0, targetPos.z - p.surfacePos.z)
+    // Deadzone prevents micro jitter when already in-lane.
+    if (to.lengthSq() < 0.45 * 0.45) {
+      p.vel.x = damp(p.vel.x, 0, 10, dt)
+      p.vel.y = 0
+      p.vel.z = damp(p.vel.z, 0, 10, dt)
+      return
+    }
+    const desired = to.lengthSq() > 1e-6 ? to.normalize().multiplyScalar(this.config.playerSpeed * 0.65) : to
+
+    p.vel.x = damp(p.vel.x, desired.x, 6.5, dt)
+    p.vel.y = 0
+    p.vel.z = damp(p.vel.z, desired.z, 6.5, dt)
   }
 
   private orientPlayerMesh(p: Player) {
-    const n = this.arenaNormalAt(p.surfacePos)
     const offset = p.jumpHeight
-    p.mesh.position.copy(p.surfacePos).addScaledVector(n, offset)
-
-    // align capsule "up" with normal
-    const up = new THREE.Vector3(0, 1, 0)
-    const q = new THREE.Quaternion().setFromUnitVectors(up, n)
-    p.mesh.quaternion.copy(q)
+    p.mesh.position.set(p.surfacePos.x, this.floorY() + offset, p.surfacePos.z)
+    if (p.vel.lengthSq() > 0.001) {
+      const yaw = Math.atan2(p.vel.x, p.vel.z)
+      p.mesh.rotation.set(0, yaw, 0)
+    } else {
+      p.mesh.rotation.set(0, p.mesh.rotation.y, 0)
+    }
   }
 
   private updatePlanet(dt: number) {
     if (this.planet.holderId !== null) {
       const holder = this.players[this.planet.holderId]
       this.planet.heldForSec += dt
-      const n = this.arenaNormalAt(holder.surfacePos)
-      this.planet.mesh.position.copy(holder.surfacePos).addScaledVector(n, 1.15)
+      const yaw = holder.mesh.rotation.y
+      const fwd = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw))
+      this.planet.mesh.position.set(
+        holder.surfacePos.x + fwd.x * 0.9,
+        this.floorY() + 2.0,
+        holder.surfacePos.z + fwd.z * 0.9,
+      )
 
        // keep Rapier body attached to holder
        if (this.planetBody) {
@@ -770,9 +911,15 @@ export class NullballGame implements GamePublicApi {
       if (this.planetLight) this.planetLight.position.copy(this.planet.mesh.position)
 
       if (this.planet.heldForSec >= this.config.destabilizeHoldSec) {
-        this.turnover('Destabilized! Turnover.')
+        this.handleDestabilizeTurnover(holder.team)
+        return
       }
+
       return
+    }
+
+    if (this.pendingPassTimeSec > 0) {
+      this.pendingPassTimeSec = Math.max(0, this.pendingPassTimeSec - dt)
     }
 
     // Use Rapier body for position / bounce
@@ -782,13 +929,104 @@ export class NullballGame implements GamePublicApi {
       const v = this.planetBody.linvel()
       this.planet.vel.set(v.x, v.y, v.z)
       if (this.planetLight) this.planetLight.position.copy(this.planet.mesh.position)
+      // Hard constraint: never allow ball outside arena volume.
+      const beforeX = this.planet.mesh.position.x
+      const beforeY = this.planet.mesh.position.y
+      const beforeZ = this.planet.mesh.position.z
+      this.constrainToArenaVolume(this.planet.mesh.position, this.planet.vel, 0.75)
+      if (
+        this.planet.mesh.position.x !== beforeX ||
+        this.planet.mesh.position.y !== beforeY ||
+        this.planet.mesh.position.z !== beforeZ
+      ) {
+        this.planetBody.setTranslation(this.planet.mesh.position, true)
+        this.planetBody.setLinvel({ x: this.planet.vel.x, y: this.planet.vel.y, z: this.planet.vel.z }, true)
+        if (this.planetLight) this.planetLight.position.copy(this.planet.mesh.position)
+      }
     } else {
       this.planet.mesh.position.addScaledVector(this.planet.vel, dt)
       this.planet.vel.multiplyScalar(0.996)
       this.constrainToArenaVolume(this.planet.mesh.position, this.planet.vel, 0.55)
     }
 
+    // Shot behavior around black holes: deterministic orbit, then score or escape.
+    if (this.activeShot) {
+      const center = new THREE.Vector3().setFromMatrixPosition(this.activeShot.target.matrixWorld)
+      this.activeShot.orbitTimeSec += dt
+      const t = clamp(this.activeShot.orbitTimeSec / this.activeShot.orbitDurationSec, 0, 1)
+      const omega = (2.7 + this.activeShot.power * 2.2) * this.activeShot.orbitDir
+      this.activeShot.orbitAngle += omega * dt
+
+      if (this.activeShot.willScore) {
+        // Spiral inward late in orbit.
+        const pull = t < 0.45 ? 0 : 2.3 + this.activeShot.power * 2.4
+        this.activeShot.orbitRadius = Math.max(0.75, this.activeShot.orbitRadius - pull * dt)
+      } else {
+        // Misses orbit for a bit, then drift outward and break.
+        const out = t < 0.65 ? 0.0 : 2.2 + (1 - this.activeShot.power) * 2.0
+        this.activeShot.orbitRadius = Math.min(7.2, this.activeShot.orbitRadius + out * dt)
+      }
+
+      const px = center.x + Math.cos(this.activeShot.orbitAngle) * this.activeShot.orbitRadius
+      const pz = center.z + Math.sin(this.activeShot.orbitAngle) * this.activeShot.orbitRadius
+      // Orbit directly around black hole center plane.
+      this.planet.mesh.position.set(px, center.y, pz)
+      const tangentVel = new THREE.Vector3(
+        -Math.sin(this.activeShot.orbitAngle) * omega * this.activeShot.orbitRadius,
+        0,
+        Math.cos(this.activeShot.orbitAngle) * omega * this.activeShot.orbitRadius,
+      )
+      this.planet.vel.copy(tangentVel)
+
+      if (this.planetBody) {
+        this.planetBody.setTranslation(this.planet.mesh.position, true)
+        this.planetBody.setLinvel({ x: tangentVel.x, y: 0, z: tangentVel.z }, true)
+      }
+      if (this.planetLight) this.planetLight.position.copy(this.planet.mesh.position)
+
+      if (this.activeShot.willScore && this.activeShot.orbitRadius <= 0.95) {
+        this.handleScore(this.activeShot.team)
+        this.activeShot = null
+        return
+      }
+      // Full gauge shot should always resolve as a score even if radius
+      // threshold wasn't crossed due frame timing.
+      if (this.activeShot.willScore && this.activeShot.power >= 0.985 && this.activeShot.orbitTimeSec >= this.activeShot.orbitDurationSec) {
+        this.handleScore(this.activeShot.team)
+        this.activeShot = null
+        return
+      }
+      if (!this.activeShot.willScore && this.activeShot.orbitRadius >= 6.8) {
+        // Miss resolved: hand back to normal physics with current velocity.
+        this.activeShot = null
+      }
+    }
+
     // pickup by proximity
+    if (this.pendingPassTargetId !== null) {
+      const target = this.players.find((p) => p.id === this.pendingPassTargetId)
+      if (target) {
+        // Assisted pass: gently steer ball toward receiver and prioritize their catch.
+        const to = new THREE.Vector3().subVectors(target.surfacePos, this.planet.mesh.position)
+        to.y = 0
+        if (to.lengthSq() > 1e-6) {
+          const dir = to.normalize()
+          const assistVel = dir.multiplyScalar(16)
+          this.planet.vel.lerp(assistVel, 0.16)
+          if (this.planetBody) {
+            this.planetBody.setLinvel(
+              { x: this.planet.vel.x, y: this.planet.vel.y, z: this.planet.vel.z },
+              true,
+            )
+          }
+        }
+        if (target.surfacePos.distanceTo(this.planet.mesh.position) < 1.5 || this.pendingPassTimeSec <= 0) {
+          this.pickupPlanet(target)
+          return
+        }
+      }
+    }
+
     for (const p of this.players) {
       if (p.surfacePos.distanceTo(this.planet.mesh.position) < 1.35) {
         this.pickupPlanet(p)
@@ -804,8 +1042,7 @@ export class NullballGame implements GamePublicApi {
       if (!s.alive) continue
       if (s.holderId !== null) {
         const holder = this.players[s.holderId]
-        const n = this.arenaNormalAt(holder.surfacePos)
-        s.mesh.position.copy(holder.surfacePos).addScaledVector(n, 1.45)
+        s.mesh.position.set(holder.surfacePos.x, this.floorY() + 1.7, holder.surfacePos.z)
         s.light.position.copy(s.mesh.position)
         s.vel.set(0, 0, 0)
         continue
@@ -813,7 +1050,9 @@ export class NullballGame implements GamePublicApi {
 
       s.mesh.position.addScaledVector(s.vel, dt)
       s.vel.multiplyScalar(0.985)
-      this.constrainToArenaVolume(s.mesh.position, s.vel, 0.28)
+      s.mesh.position.y = this.floorY() + 0.55
+      s.mesh.position.x = clamp(s.mesh.position.x, -this.arenaHalf.x + 0.6, this.arenaHalf.x - 0.6)
+      s.mesh.position.z = clamp(s.mesh.position.z, -this.arenaHalf.z + 0.6, this.arenaHalf.z - 0.6)
       s.light.position.copy(s.mesh.position)
 
       // hit detection (knockdown = drop planet)
@@ -841,22 +1080,26 @@ export class NullballGame implements GamePublicApi {
     const aliveCount = this.suns.filter((s) => s.alive).length
     if (aliveCount >= this.config.sunMaxCount) return
 
-    const geo = new THREE.SphereGeometry(0.46, 20, 12)
-    const mat = new THREE.MeshStandardMaterial({ color: 0xfff2a0, emissive: 0xffb100, emissiveIntensity: 2.0, metalness: 0.02, roughness: 0.25 })
+    const geo = new THREE.IcosahedronGeometry(0.46, 0)
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xfff2a0,
+      emissive: 0xffb100,
+      emissiveIntensity: 2.0,
+      metalness: 0.02,
+      roughness: 0.25,
+      map: this.sunTexture ?? undefined,
+    })
     const mesh = new THREE.Mesh(geo, mat)
     const light = new THREE.PointLight(0xffc455, 14, 18)
 
     // Spawn near players so you can actually pick them up
     const near = this.players[Math.floor(Math.random() * this.players.length)]
-    const n = this.arenaNormalAt(near.surfacePos)
-    const tangentA = new THREE.Vector3().crossVectors(n, new THREE.Vector3(0, 1, 0))
-    if (tangentA.lengthSq() < 1e-6) tangentA.set(1, 0, 0)
-    tangentA.normalize()
-    const tangentB = new THREE.Vector3().crossVectors(n, tangentA).normalize()
-    const offset = new THREE.Vector3()
-      .addScaledVector(tangentA, randRange(-3.5, 3.5))
-      .addScaledVector(tangentB, randRange(-3.5, 3.5))
-    mesh.position.copy(this.projectToArenaSurface(new THREE.Vector3().copy(near.surfacePos).add(offset))).addScaledVector(n, 0.8)
+    const offset = new THREE.Vector3(randRange(-3.5, 3.5), 0, randRange(-3.5, 3.5))
+    mesh.position.set(
+      clamp(near.surfacePos.x + offset.x, -this.arenaHalf.x + 0.6, this.arenaHalf.x - 0.6),
+      this.floorY() + 0.55,
+      clamp(near.surfacePos.z + offset.z, -this.arenaHalf.z + 0.6, this.arenaHalf.z - 0.6),
+    )
     this.scene3.add(mesh)
     this.scene3.add(light)
 
@@ -895,38 +1138,13 @@ export class NullballGame implements GamePublicApi {
     s.holderId = null
     p.holdingSun = false
 
-    // throw along tangent forward from human yaw; bots throw toward ball carrier if exists
+    // throw along player's tangent forward basis
     const n = this.arenaNormalAt(p.surfacePos)
-    const forward = new THREE.Vector3(0, 0, -1).applyAxisAngle(n, p.yaw)
-    const tangent = forward.sub(n.multiplyScalar(forward.dot(n))).normalize()
+    const tangent = this.safeTangent(
+      p.basisForward.clone().sub(n.multiplyScalar(p.basisForward.dot(n))),
+    )
     s.vel.copy(tangent).multiplyScalar(16)
     this.message = 'Sun thrown.'
-  }
-
-  private tryPassOrShoot(p: Player) {
-    if (this.planet.holderId !== p.id) {
-      // if close enough to loose planet, pickup; else do nothing
-      if (this.planet.holderId === null && p.surfacePos.distanceTo(this.planet.mesh.position) < 1.6) {
-        this.pickupPlanet(p)
-      }
-      return
-    }
-
-    // Decide: if aimed near enemy goal direction, shoot; else pass to nearest teammate
-    const goal = p.team === 0 ? this.goalB : this.goalA
-    const goalPos = new THREE.Vector3().setFromMatrixPosition(goal.matrixWorld)
-    const toGoal = new THREE.Vector3().subVectors(goalPos, p.surfacePos).normalize()
-
-    const n = this.arenaNormalAt(p.surfacePos)
-    const forward = new THREE.Vector3(0, 0, -1).applyAxisAngle(n, p.yaw).normalize()
-    const aim = this.safeTangent(forward.sub(n.multiplyScalar(forward.dot(n))))
-
-    const aimDot = aim.dot(toGoal)
-    if (aimDot > 0.55) {
-      this.shootPlanet(p, aim)
-    } else {
-      this.passPlanet(p)
-    }
   }
 
   private passPlanet(p: Player) {
@@ -945,15 +1163,23 @@ export class NullballGame implements GamePublicApi {
       return
     }
 
-    // MVP “clean pass”: immediately transfer possession to receiver
+    // Visible pass travel: release ball and send toward teammate.
     const recv = best
-    const nRecv = this.arenaNormalAt(recv.surfacePos)
-    this.planet.holderId = recv.id
+    this.planet.holderId = null
     this.planet.heldForSec = 0
-    this.planet.vel.set(0, 0, 0)
-    this.planet.mesh.position.copy(recv.surfacePos).addScaledVector(nRecv, 1.15)
-    this.controlledPlayerId = recv.id
-    this.message = `Pass → Player ${recv.id + 1}`
+    const from = this.planet.mesh.position.clone()
+    const to = new THREE.Vector3(recv.surfacePos.x, this.floorY() + 2.2, recv.surfacePos.z)
+    const dir = new THREE.Vector3().subVectors(to, from).normalize()
+    const passSpeed = 15.5
+    this.planet.mesh.position.copy(from)
+    this.planet.vel.copy(dir).multiplyScalar(passSpeed)
+    this.pendingPassTargetId = recv.id
+    this.pendingPassTimeSec = 1.1
+    if (this.planetBody) {
+      this.planetBody.setTranslation(from, true)
+      this.planetBody.setLinvel({ x: this.planet.vel.x, y: this.planet.vel.y, z: this.planet.vel.z }, true)
+    }
+    this.message = `Pass sent → Player ${recv.id + 1}`
   }
 
   private shootPlanet(p: Player, aimTangent: THREE.Vector3) {
@@ -964,9 +1190,36 @@ export class NullballGame implements GamePublicApi {
 
     this.planet.holderId = null
     this.planet.heldForSec = 0
-    const launchPos = new THREE.Vector3().copy(p.surfacePos).addScaledVector(aimTangent, 1.6)
+    const goal = p.team === 0 ? this.goalB : this.goalA
+    const goalPos = new THREE.Vector3().setFromMatrixPosition(goal.matrixWorld)
+    const launchPos = new THREE.Vector3().copy(p.surfacePos).addScaledVector(aimTangent, 1.2)
+    const dirToGoal = new THREE.Vector3().subVectors(goalPos, launchPos).normalize()
     this.planet.mesh.position.copy(launchPos)
-    this.planet.vel.copy(aimTangent).multiplyScalar(speed)
+    this.planet.vel.copy(dirToGoal).multiplyScalar(speed)
+    const targetGoal = p.team === 0 ? this.goalB : this.goalA
+    // Round-safe "full gauge" guarantee:
+    // HUD may display 100% while raw float is slightly below 1.
+    const fullGaugeThreshold = 0.985
+    const guaranteed = power >= fullGaugeThreshold
+    const willScore = guaranteed || Math.random() < power
+    const orbitDurationSec = 0.55 + (1 - power) * 2.35
+    const center = new THREE.Vector3().setFromMatrixPosition(targetGoal.matrixWorld)
+    const rel = new THREE.Vector3(launchPos.x - center.x, 0, launchPos.z - center.z)
+    const radius = clamp(rel.length(), 2.2, 5.8)
+    const angle = Math.atan2(rel.z, rel.x)
+    this.activeShot = {
+      team: p.team,
+      target: targetGoal,
+      power,
+      willScore,
+      orbitTimeSec: 0,
+      orbitDurationSec,
+      orbitAngle: angle,
+      orbitRadius: radius,
+      orbitDir: Math.random() < 0.5 ? -1 : 1,
+    }
+    this.pendingPassTargetId = null
+    this.pendingPassTimeSec = 0
     if (this.planetBody) {
       this.planetBody.setTranslation(launchPos, true)
       this.planetBody.setLinvel(
@@ -981,9 +1234,25 @@ export class NullballGame implements GamePublicApi {
   }
 
   private pickupPlanet(p: Player) {
+    const wasLoose = this.planet.holderId === null
     this.planet.holderId = p.id
     this.planet.heldForSec = 0
     this.planet.vel.set(0, 0, 0)
+    this.pendingPassTargetId = null
+    this.pendingPassTimeSec = 0
+    this.activeShot = null
+    if (p.team === 0) {
+      this.controlledPlayerId = p.id
+    }
+    if (wasLoose) {
+      // Small settle window avoids teammate jitter right on catch.
+      this.formationStabilizeSec = 0.16
+      for (const pl of this.players) {
+        if (pl.id !== p.id) {
+          pl.vel.set(0, 0, 0)
+        }
+      }
+    }
     this.message = p.isHuman ? 'Planet secured.' : this.message
   }
 
@@ -1002,18 +1271,61 @@ export class NullballGame implements GamePublicApi {
     if (this.planetLight) this.planetLight.position.copy(this.planet.mesh.position)
   }
 
-  private turnover(msg: string) {
-    this.respawnLoosePlanetCenterFloor()
-    this.possessionGauge01 = 0
-    this.message = msg
-  }
+  private kickoffToTeam(team: TeamId) {
+    // Reset players to floor lanes for a clean post-score restart.
+    for (let i = 0; i < this.players.length; i++) {
+      const p = this.players[i]
+      p.vel.set(0, 0, 0)
+      p.surfacePos.copy(this.spawnPointOnFloor(p.team, i % 3))
+      p.jumpHeight = 0
+      p.jumpTime = 0
+      p.isJumping = false
+      this.orientPlayerMesh(p)
+    }
 
-  private respawnLoosePlanetCenterFloor() {
-    const pos = new THREE.Vector3(0, -this.arenaHalf.y + 1.1, 0)
-    this.planet.holderId = null
+    const receiver = this.players.find((p) => p.team === team) ?? this.players[0]
+    const n = this.arenaNormalAt(receiver.surfacePos)
+    const pos = new THREE.Vector3().copy(receiver.surfacePos).addScaledVector(n, 2.2)
+
+    this.planet.holderId = receiver.id
     this.planet.heldForSec = 0
     this.planet.vel.set(0, 0, 0)
     this.planet.mesh.position.copy(pos)
+    if (this.planetBody) {
+      this.planetBody.setTranslation(pos, true)
+      this.planetBody.setLinvel({ x: 0, y: 0, z: 0 }, true)
+    }
+    if (this.planetLight) this.planetLight.position.copy(pos)
+
+    this.controlledPlayerId = receiver.id
+    this.possessionTeam = receiver.team
+    this.activeShot = null
+    this.pendingPassTargetId = null
+    this.pendingPassTimeSec = 0
+  }
+
+  private handleScore(teamScoring: TeamId) {
+    this.score[teamScoring]++
+    this.message = teamScoring === 0 ? 'Team A scores!' : 'Team B scores!'
+    // Offense-only playtest flow.
+    this.kickoffToTeam(0)
+    this.possessionGauge01 = 0
+  }
+
+  private handleDestabilizeTurnover(teamWithBall: TeamId) {
+    // For offense testing with one team active: explode and drop to center floor.
+    this.message = `Destabilized! Turnover from Team ${teamWithBall === 0 ? 'A' : 'B'}.`
+    this.planet.holderId = null
+    this.planet.heldForSec = 0
+    this.possessionTeam = null
+    this.possessionGauge01 = 0
+    this.pendingPassTargetId = null
+    this.pendingPassTimeSec = 0
+    this.activeShot = null
+
+    const pos = new THREE.Vector3(0, this.floorY() + 0.9, 0)
+    this.planet.mesh.position.copy(pos)
+    this.planet.vel.set(0, 0, 0)
     if (this.planetBody) {
       this.planetBody.setTranslation(pos, true)
       this.planetBody.setLinvel({ x: 0, y: 0, z: 0 }, true)
@@ -1026,31 +1338,35 @@ export class NullballGame implements GamePublicApi {
     const aPos = new THREE.Vector3().setFromMatrixPosition(this.goalA.matrixWorld)
     const bPos = new THREE.Vector3().setFromMatrixPosition(this.goalB.matrixWorld)
 
-    const scoreGoal = (teamScoring: TeamId) => {
-      this.score[teamScoring]++
-      this.message = teamScoring === 0 ? 'Team A scores!' : 'Team B scores!'
-      this.respawnLoosePlanetCenterFloor()
+    // Offense-only scoring target: enemy black hole only.
+    if (pos.distanceTo(bPos) < 1.15) {
+      if (!this.activeShot || this.activeShot.willScore) {
+        this.handleScore(0)
+        return
+      }
+      // If this shot was determined to miss, force a bounce out.
+      const out = new THREE.Vector3().subVectors(pos, bPos).normalize().multiplyScalar(12)
+      this.planet.vel.copy(out)
+      if (this.planetBody) this.planetBody.setLinvel({ x: out.x, y: out.y, z: out.z }, true)
+      this.activeShot = null
+    }
+
+    // Ignore own-goal score events for offense practice.
+    if (pos.distanceTo(aPos) < 1.15) {
+      this.message = 'Own goal ignored in offense practice.'
+      this.kickoffToTeam(0)
       this.possessionGauge01 = 0
+      return
     }
 
-    // event horizon radius
-    if (pos.distanceTo(aPos) < 1.15) scoreGoal(1)
-    if (pos.distanceTo(bPos) < 1.15) scoreGoal(0)
-
-    // gravitational field: curve trajectory toward hole
-    const applyGrav = (center: THREE.Vector3) => {
-      const to = new THREE.Vector3().subVectors(center, pos)
-      const d = to.length()
-      if (d > 6.0 || d < 1.15) return
-      const strength = (1 / Math.max(1.5, d)) * 22
-      this.planet.vel.addScaledVector(to.normalize(), strength * 0.016)
-    }
-    applyGrav(aPos)
-    applyGrav(bPos)
+    // Keep non-shot ball behavior purely normal physics.
   }
 
   private updateCamera(dt: number) {
-    const target = this.planet?.mesh?.position ? this.planet.mesh.position : new THREE.Vector3(0, 0, 0)
+    const rawTarget = this.planet?.mesh?.position ? this.planet.mesh.position : new THREE.Vector3(0, 0, 0)
+    // Smooth look target to remove brief pass-catch camera shake.
+    this.cameraTarget.lerp(rawTarget, 1 - Math.exp(-8 * dt))
+    const target = this.cameraTarget
 
     // Broadcast camera: behind/above enemy goal (+Z), but only as far as needed
     // to frame the whole arena.
@@ -1078,9 +1394,55 @@ export class NullballGame implements GamePublicApi {
   private spawnPointOnFloor(team: TeamId, lane: number) {
     const lanes = [-this.arenaHalf.x * 0.45, 0, this.arenaHalf.x * 0.45]
     const x = lanes[Math.max(0, Math.min(2, lane))]
-    const zBase = team === 0 ? -this.arenaHalf.z * 0.45 : this.arenaHalf.z * 0.45
-    const pos = new THREE.Vector3(x, -this.arenaHalf.y + 0.02, zBase + randRange(-1.2, 1.2))
-    return this.projectToArenaSurface(pos)
+    // Offense practice: Team A attacks -Z goal, so spawn on +Z side.
+    const zBase = team === 0 ? this.arenaHalf.z * 0.45 : -this.arenaHalf.z * 0.45
+    return new THREE.Vector3(x, this.floorY(), zBase + randRange(-1.2, 1.2))
+  }
+
+  private floorY() {
+    return -this.arenaHalf.y + 0.25
+  }
+
+  private offenseLaneAnchors(zCenter: number) {
+    // Relative to attacking the -Z goal.
+    const xL = this.arenaHalf.x * 0.45
+    const z = clamp(zCenter, -this.arenaHalf.z * 0.75, this.arenaHalf.z * 0.75)
+    return [
+      new THREE.Vector3(-xL, this.floorY(), z), // left
+      new THREE.Vector3(0, this.floorY(), z), // middle
+      new THREE.Vector3(xL, this.floorY(), z), // right
+    ]
+  }
+
+  private computeOffenseLaneTargets() {
+    const targets = new Map<number, THREE.Vector3>()
+    const me = this.players[this.controlledPlayerId] ?? this.players[0]
+
+    // Stable lane detection from X thresholds prevents rapid lane flip jitter.
+    const laneThreshold = this.arenaHalf.x * 0.18
+    let meLane: 0 | 1 | 2 = this.controlledLane
+    if (me.surfacePos.x < -laneThreshold) meLane = 0
+    else if (me.surfacePos.x > laneThreshold) meLane = 2
+    else meLane = 1
+    this.controlledLane = meLane
+
+    // Formation moves up/down court with ball-carrier.
+    const anchors = this.offenseLaneAnchors(me.surfacePos.z)
+
+    const remaining = [0, 1, 2].filter((i) => i !== meLane)
+    const bots = this.players.filter((p) => p.id !== this.controlledPlayerId)
+
+    if (bots.length === 1) {
+      targets.set(bots[0].id, anchors[remaining[0]])
+      return targets
+    }
+    if (bots.length >= 2) {
+      // Stable assignment by id order to avoid oscillation.
+      const sortedBots = [...bots].sort((a, b) => a.id - b.id)
+      targets.set(sortedBots[0].id, anchors[remaining[0]])
+      targets.set(sortedBots[1].id, anchors[remaining[1]])
+    }
+    return targets
   }
 
   // Rounded box SDF helpers (Rocket League–like arena with spherical edges)
@@ -1102,19 +1464,6 @@ export class NullballGame implements GamePublicApi {
     const n = new THREE.Vector3(dx, dy, dz)
     if (n.lengthSq() < 1e-8) return new THREE.Vector3(0, 1, 0)
     return n.normalize()
-  }
-
-  private projectToArenaSurface(p: THREE.Vector3) {
-    // Iterate along gradient to reach the surface (distance ~ 0)
-    const out = new THREE.Vector3().copy(p)
-    if (out.lengthSq() < 1e-8) out.set(0.01, 0.02, 0.03)
-    for (let i = 0; i < 8; i++) {
-      const d = this.signedDistanceRoundedBox(out)
-      const n = this.arenaNormalAt(out)
-      out.addScaledVector(n, -d)
-      if (Math.abs(d) < 1e-3) break
-    }
-    return out
   }
 
   private constrainToArenaVolume(pos: THREE.Vector3, vel: THREE.Vector3, radius: number) {

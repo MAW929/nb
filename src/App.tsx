@@ -71,8 +71,9 @@ function App() {
 
         <div className="controlsPanel">
           <span className="controlsTitle">Controls</span>
-          <span>`WASD` move · `Space` jump · `E` pass/shoot</span>
-          <span>`F` pick up sun · `Q` or click throw sun</span>
+          <span>`WASD` move · `Space` jump</span>
+          <span>`U` pass (offense) / pick up sun (defense)</span>
+          <span>`I` shoot (offense) / throw sun (defense)</span>
         </div>
 
         {hud?.message ? <div className="msg">{hud.message}</div> : null}
