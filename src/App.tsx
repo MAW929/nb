@@ -1,73 +1,84 @@
-import { useEffect, useRef } from 'react'
-import * as THREE from 'three'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { NullballGame } from './game/engine'
+import type { HudState } from './game/types'
+import './App.css'
 
 function App() {
   const hostRef = useRef<HTMLDivElement | null>(null)
+  const gameRef = useRef<NullballGame | null>(null)
+  const [hud, setHud] = useState<HudState | null>(null)
 
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
-    renderer.setClearColor(0x0b0c10, 1)
-    host.appendChild(renderer.domElement)
-
-    const scene = new THREE.Scene()
-
-    const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 100)
-    camera.position.set(0, 0.8, 3.2)
-
-    const ambient = new THREE.AmbientLight(0xffffff, 0.35)
-    scene.add(ambient)
-
-    const key = new THREE.DirectionalLight(0xffffff, 1.2)
-    key.position.set(3, 4, 2)
-    scene.add(key)
-
-    const ballGeo = new THREE.SphereGeometry(0.7, 48, 32)
-    const ballMat = new THREE.MeshStandardMaterial({
-      color: 0xe5e7eb,
-      metalness: 0.15,
-      roughness: 0.35,
-    })
-    const ball = new THREE.Mesh(ballGeo, ballMat)
-    scene.add(ball)
-
-    const resize = () => {
-      const { width, height } = host.getBoundingClientRect()
-      renderer.setSize(Math.max(1, Math.floor(width)), Math.max(1, Math.floor(height)), false)
-      camera.aspect = width / Math.max(1, height)
-      camera.updateProjectionMatrix()
-    }
-    resize()
+    const game = new NullballGame(host)
+    gameRef.current = game
 
     let raf = 0
-    const clock = new THREE.Clock()
-    const animate = () => {
-      raf = window.requestAnimationFrame(animate)
-      const t = clock.getElapsedTime()
-      ball.rotation.y = t * 0.9
-      ball.rotation.x = t * 0.35
-      renderer.render(scene, camera)
+    const tickHud = () => {
+      raf = window.requestAnimationFrame(tickHud)
+      setHud(game.getHudState())
     }
-    animate()
-
-    window.addEventListener('resize', resize, { passive: true })
+    tickHud()
 
     return () => {
-      window.removeEventListener('resize', resize)
       window.cancelAnimationFrame(raf)
-
-      ballGeo.dispose()
-      ballMat.dispose()
-      renderer.dispose()
-
-      host.removeChild(renderer.domElement)
+      game.dispose()
+      gameRef.current = null
     }
   }, [])
 
-  return <div ref={hostRef} style={{ width: '100%', height: '100%' }} />
+  const timeStr = useMemo(() => {
+    if (!hud) return '—:—'
+    const t = Math.max(0, Math.floor(hud.timeLeftSec))
+    const m = Math.floor(t / 60)
+    const s = String(t % 60).padStart(2, '0')
+    return `${m}:${s}`
+  }, [hud])
+
+  return (
+    <div className="app">
+      <div ref={hostRef} className="viewport" />
+      <div className="hud">
+        <div className="topRow">
+          <div className="pill">
+            <span className="label">Time</span>
+            <span className="value">{timeStr}</span>
+          </div>
+          <div className="score">
+            <span className="teamA">{hud?.score[0] ?? 0}</span>
+            <span className="sep">—</span>
+            <span className="teamB">{hud?.score[1] ?? 0}</span>
+          </div>
+          <div className="pill">
+            <span className="label">Gauge</span>
+            <span className="value">{Math.round((hud?.possessionGauge01 ?? 0) * 100)}%</span>
+          </div>
+        </div>
+
+        <div className="barWrap">
+          <div className="bar">
+            <div className="barFill" style={{ width: `${Math.round((hud?.possessionGauge01 ?? 0) * 100)}%` }} />
+          </div>
+          <div className="barLabel">
+            Possession: {hud?.possessionTeam === null ? 'None' : hud?.possessionTeam === 0 ? 'Team A' : 'Team B'}
+            {hud?.destabilizeLeftSec !== null
+              ? ` · Destabilize in ${hud?.destabilizeLeftSec.toFixed(1)}s`
+              : ''}
+          </div>
+        </div>
+
+        <div className="controlsPanel">
+          <span className="controlsTitle">Controls</span>
+          <span>`WASD` move · `Space` jump · `E` pass/shoot</span>
+          <span>`F` pick up sun · `Q` or click throw sun</span>
+        </div>
+
+        {hud?.message ? <div className="msg">{hud.message}</div> : null}
+      </div>
+    </div>
+  )
 }
 
 export default App
