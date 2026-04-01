@@ -13,6 +13,8 @@ type Player = {
   pitch: number
   basisForward: THREE.Vector3
   basisRight: THREE.Vector3
+  faceYaw: number
+  carryDir: THREE.Vector3
   surfacePos: THREE.Vector3 // position on ellipsoid surface
   vel: THREE.Vector3
   mesh: THREE.Object3D
@@ -72,7 +74,6 @@ export class NullballGame implements GamePublicApi {
   private paused = false
   private initialized = false
   private controlledPlayerId = 0
-  private controlledLane: 0 | 1 | 2 = 1
 
   private players: Player[] = []
   private planet!: Planet
@@ -96,6 +97,12 @@ export class NullballGame implements GamePublicApi {
     | null = null
   private cameraTarget = new THREE.Vector3()
   private formationStabilizeSec = 0
+  private enemyPassCooldownSec = 0
+  private enemyShootCooldownSec = 0
+  // Temporary debug mode: disable Team A influence to observe enemy AI only.
+  private readonly enemyOnlyPreview = false
+  // Temporary debug mode: 1v1 offense vs defense (no passing/suns/destabilize).
+  private readonly oneVOnePreview = true
 
   private running = true
   private timeLeftSec: number
@@ -218,6 +225,8 @@ export class NullballGame implements GamePublicApi {
         p.basisForward = this.safeTangent(worldFwd.sub(nP.clone().multiplyScalar(worldFwd.dot(nP))))
         p.basisRight = this.safeTangent(new THREE.Vector3().crossVectors(p.basisForward, nP))
       }
+      p.faceYaw = 0
+      p.carryDir.set(0, 0, 1)
       p.isJumping = false
       p.jumpTime = 0
       p.jumpHeight = 0
@@ -607,6 +616,8 @@ export class NullballGame implements GamePublicApi {
         pitch: 0,
         basisForward,
         basisRight,
+        faceYaw: angle + Math.PI,
+        carryDir: new THREE.Vector3(0, 0, 1),
         surfacePos: pos,
         vel: new THREE.Vector3(),
         mesh,
@@ -618,11 +629,23 @@ export class NullballGame implements GamePublicApi {
       }
     }
 
-    this.players = [
-      mkPlayer(0, 0, true, 0.0),
-      mkPlayer(1, 0, false, 1.8),
-      mkPlayer(2, 0, false, -1.8),
-    ]
+    this.players = this.oneVOnePreview
+      ? [
+          // Team A (you)
+          mkPlayer(0, 0, true, 0.0),
+          // Team B (defender)
+          mkPlayer(1, 1, false, Math.PI),
+        ]
+      : [
+          // Team A (you)
+          mkPlayer(0, 0, true, 0.0),
+          mkPlayer(1, 0, false, 1.8),
+          mkPlayer(2, 0, false, -1.8),
+          // Team B (enemy)
+          mkPlayer(3, 1, false, Math.PI),
+          mkPlayer(4, 1, false, Math.PI + 1.6),
+          mkPlayer(5, 1, false, Math.PI - 1.6),
+        ]
 
     // Planet (same size as suns but unique shape + green color)
     const planetObj = new THREE.Group()
@@ -663,16 +686,20 @@ export class NullballGame implements GamePublicApi {
       body,
     )
     this.planetBody = body
-    // Start with human holding the planet
-    const human = this.players[0]
-    const n = this.arenaNormalAt(human.surfacePos)
-    const startPos = new THREE.Vector3().copy(human.surfacePos).addScaledVector(n, 2.2)
+    // Start possession:
+    // - 1v1: enemy starts with ball (you play defense)
+    // - otherwise: enemy starts (defense playtest)
+    const starter = this.players.find((p) => p.team === 1) ?? this.players[0]
+    const n = this.arenaNormalAt(starter.surfacePos)
+    const startPos = new THREE.Vector3().copy(starter.surfacePos).addScaledVector(n, 2.2)
     this.planet.mesh.position.copy(startPos)
     this.planet.vel.set(0, 0, 0)
-    this.planet.holderId = human.id
+    this.planet.holderId = starter.id
     this.planet.heldForSec = 0
-    this.possessionTeam = human.team
-    this.message = 'Planet secured. Move with WASD, U to pass/pickup, I to shoot/throw.'
+    this.possessionTeam = starter.team
+    this.message = this.oneVOnePreview
+      ? '1v1 mode: defend vs enemy offense. (Passing/suns/destabilize disabled)'
+      : 'Enemy starts with planet. Defend with suns; stop their pass chain.'
 
     // keep Rapier body in sync
     if (this.planetBody) {
@@ -755,9 +782,27 @@ export class NullballGame implements GamePublicApi {
   private updatePlayers(dt: number) {
     const human = this.players[this.controlledPlayerId] ?? this.players[0]
     const input = this.input.snapshot()
+    const disableTeamA = this.enemyOnlyPreview
+    const oneVOne = this.oneVOnePreview
+    const enemyHolder =
+      this.planet.holderId !== null && this.players[this.planet.holderId]
+        ? this.players[this.planet.holderId]
+        : null
+
+    // Defense: when enemy has the planet, Team A plays man-to-man and control
+    // switches to the defender assigned to the current ball-carrier.
+    if (!disableTeamA && enemyHolder && enemyHolder.team === 1) {
+      const marks = this.computeManMarks(0, 1)
+      const onBallDefenderId = this.findDefenderForOffender(marks, enemyHolder.id)
+      if (onBallDefenderId !== null && onBallDefenderId !== this.controlledPlayerId) {
+        this.controlledPlayerId = onBallDefenderId
+      }
+    }
     if (this.formationStabilizeSec > 0) {
       this.formationStabilizeSec = Math.max(0, this.formationStabilizeSec - dt)
     }
+    this.enemyPassCooldownSec = Math.max(0, this.enemyPassCooldownSec - dt)
+    this.enemyShootCooldownSec = Math.max(0, this.enemyShootCooldownSec - dt)
 
     if (input.jumpPressed && !human.isJumping) {
       human.isJumping = true
@@ -784,9 +829,23 @@ export class NullballGame implements GamePublicApi {
     human.vel.y = damp(human.vel.y, desired.y, 12, dt)
     human.vel.z = damp(human.vel.z, desired.z, 12, dt)
 
+    if (move.lengthSq() > 1e-6) {
+      const wantYaw = Math.atan2(desired.x, desired.z)
+      human.faceYaw = this.dampAngle(human.faceYaw, wantYaw, 14, dt)
+      human.carryDir.lerp(new THREE.Vector3(Math.sin(human.faceYaw), 0, Math.cos(human.faceYaw)), 1 - Math.exp(-10 * dt))
+    }
+
+    if (disableTeamA) {
+      // Keep player team inert while testing enemy AI behavior.
+      human.vel.set(0, 0, 0)
+      human.isJumping = false
+      human.jumpTime = 0
+      human.jumpHeight = 0
+    }
+
     // abilities (MVP placeholders)
     const now = performance.now() / 1000
-    if (input.passPressed && now >= human.canPassAt) {
+    if (!oneVOne && !disableTeamA && input.passPressed && now >= human.canPassAt) {
       human.canPassAt = now + this.config.passCooldownSec
       if (this.planet.holderId === human.id) {
         this.passPlanet(human)
@@ -795,34 +854,103 @@ export class NullballGame implements GamePublicApi {
       }
     }
 
-    if (input.throwPressed) {
+    if (!disableTeamA && input.throwPressed) {
       if (this.planet.holderId === human.id) {
         const shotDir = fwdT.clone()
         this.shootPlanet(human, shotDir)
-      } else {
+      } else if (!oneVOne) {
         this.tryThrowSun(human)
       }
     }
 
-    // Offense practice AI: maintain lane formation unless ball is loose.
-    if (this.formationStabilizeSec > 0) {
+    // Team A bots: man-to-man defense when enemy has ball; otherwise lane formation.
+    const enemyHasBall = this.planet.holderId !== null && enemyHolder && enemyHolder.team === 1
+    if (disableTeamA) {
       for (const p of this.players) {
+        if (p.team !== 0) continue
+        p.vel.x = damp(p.vel.x, 0, 12, dt)
+        p.vel.y = 0
+        p.vel.z = damp(p.vel.z, 0, 12, dt)
+      }
+    } else if (enemyHasBall) {
+      const marks = this.computeManMarks(0, 1)
+      for (const p of this.players) {
+        if (p.team !== 0) continue
+        if (p.id === this.controlledPlayerId) continue
+        const offenderId = marks.get(p.id)
+        if (offenderId === undefined) continue
+        const offender = this.players[offenderId]
+        if (!offender) continue
+        const guardTarget = this.computeGuardTarget(offender, p)
+        this.stepBot(p, dt, guardTarget)
+      }
+    } else if (this.formationStabilizeSec > 0) {
+      for (const p of this.players) {
+        if (p.team !== 0) continue
         if (p.id === this.controlledPlayerId) continue
         p.vel.x = damp(p.vel.x, 0, 10, dt)
         p.vel.y = 0
         p.vel.z = damp(p.vel.z, 0, 10, dt)
       }
     } else {
-      const laneTargets = this.computeOffenseLaneTargets()
+      const laneTargetsA = this.computeLaneTargetsForTeam(0)
       for (const p of this.players) {
+        if (p.team !== 0) continue
         if (p.id === this.controlledPlayerId) continue
-        const t = laneTargets.get(p.id)
+        const t = laneTargetsA.get(p.id)
         this.stepBot(p, dt, t ?? p.surfacePos)
       }
     }
 
+    // Enemy team AI:
+    // - 1v1: enemy plays offense (drive + shoot), no passing.
+    // - otherwise: normal enemy behavior (advance/pass/shoot logic).
+    if (oneVOne) {
+      const ai = this.players.find((p) => p.team === 1) ?? null
+      const holder =
+        this.planet.holderId !== null && this.players[this.planet.holderId] ? this.players[this.planet.holderId] : null
+      if (ai) {
+        if (holder && holder.team === 0) {
+          // You have the ball: AI plays defense and stays in front toward your scoring goal.
+          const guardTarget = this.computeGuardTargetToGoal(holder, ai, this.goalB)
+          this.stepBot(ai, dt, guardTarget)
+        } else if (this.planet.holderId === ai.id) {
+          // AI has the ball: AI attacks and you defend.
+          this.stepEnemyCarrier(ai, dt)
+          this.enemyBallLogic()
+        } else {
+          // Loose ball: go to ball.
+          this.stepBot(ai, dt, ai.surfacePos)
+        }
+      }
+    } else {
+      const laneTargetsB = this.computeLaneTargetsForTeam(1)
+      for (const p of this.players) {
+        if (p.team !== 1) continue
+        if (this.planet.holderId === p.id) {
+          this.stepEnemyCarrier(p, dt)
+        } else {
+          const t = laneTargetsB.get(p.id)
+          this.stepBot(p, dt, t ?? p.surfacePos)
+        }
+      }
+      this.enemyBallLogic()
+    }
+
     // integrate positions on floor plane
     for (const p of this.players) {
+      if (disableTeamA && p.team === 0) {
+        // Keep Team A visually present but out of active play.
+        const parkedX = (p.id % 3 === 0 ? -1 : p.id % 3 === 1 ? 0 : 1) * (this.arenaHalf.x * 0.58)
+        const parkedZ = -this.arenaHalf.z * 0.86
+        p.surfacePos.set(parkedX, this.floorY(), parkedZ)
+        p.vel.set(0, 0, 0)
+        p.isJumping = false
+        p.jumpTime = 0
+        p.jumpHeight = 0
+        this.orientPlayerMesh(p)
+        continue
+      }
       p.surfacePos.addScaledVector(p.vel, dt)
       p.surfacePos.y = this.floorY()
       p.surfacePos.x = clamp(p.surfacePos.x, -this.arenaHalf.x + 0.8, this.arenaHalf.x - 0.8)
@@ -858,6 +986,11 @@ export class NullballGame implements GamePublicApi {
       p.vel.x = damp(p.vel.x, desired.x, 7.5, dt)
       p.vel.y = 0
       p.vel.z = damp(p.vel.z, desired.z, 7.5, dt)
+      if (desired.lengthSq() > 1e-6) {
+        const wantYaw = Math.atan2(desired.x, desired.z)
+        p.faceYaw = this.dampAngle(p.faceYaw, wantYaw, 10, dt)
+        p.carryDir.lerp(new THREE.Vector3(Math.sin(p.faceYaw), 0, Math.cos(p.faceYaw)), 1 - Math.exp(-8 * dt))
+      }
 
       const d = p.surfacePos.distanceTo(this.planet.mesh.position)
       if (d < 1.5) this.pickupPlanet(p)
@@ -878,39 +1011,43 @@ export class NullballGame implements GamePublicApi {
     p.vel.x = damp(p.vel.x, desired.x, 6.5, dt)
     p.vel.y = 0
     p.vel.z = damp(p.vel.z, desired.z, 6.5, dt)
+    if (desired.lengthSq() > 1e-6) {
+      const wantYaw = Math.atan2(desired.x, desired.z)
+      p.faceYaw = this.dampAngle(p.faceYaw, wantYaw, 8, dt)
+      p.carryDir.lerp(new THREE.Vector3(Math.sin(p.faceYaw), 0, Math.cos(p.faceYaw)), 1 - Math.exp(-6 * dt))
+    }
   }
 
   private orientPlayerMesh(p: Player) {
     const offset = p.jumpHeight
     p.mesh.position.set(p.surfacePos.x, this.floorY() + offset, p.surfacePos.z)
-    if (p.vel.lengthSq() > 0.001) {
-      const yaw = Math.atan2(p.vel.x, p.vel.z)
-      p.mesh.rotation.set(0, yaw, 0)
-    } else {
-      p.mesh.rotation.set(0, p.mesh.rotation.y, 0)
-    }
+    p.mesh.rotation.set(0, p.faceYaw, 0)
   }
 
   private updatePlanet(dt: number) {
     if (this.planet.holderId !== null) {
       const holder = this.players[this.planet.holderId]
-      this.planet.heldForSec += dt
-      const yaw = holder.mesh.rotation.y
-      const fwd = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw))
+      if (!this.oneVOnePreview) this.planet.heldForSec += dt
+      const hx = holder.mesh.position.x
+      const hz = holder.mesh.position.z
+      const hy = holder.mesh.position.y
       this.planet.mesh.position.set(
-        holder.surfacePos.x + fwd.x * 0.9,
-        this.floorY() + 2.0,
-        holder.surfacePos.z + fwd.z * 0.9,
+        hx,
+        hy + 1.55,
+        hz,
       )
 
        // keep Rapier body attached to holder
        if (this.planetBody) {
          this.planetBody.setTranslation(this.planet.mesh.position, true)
          this.planetBody.setLinvel({ x: 0, y: 0, z: 0 }, true)
+          this.planetBody.setAngvel({ x: 0, y: 0, z: 0 }, true)
+          this.planetBody.setRotation({ x: 0, y: 0, z: 0, w: 1 }, true)
        }
+      this.planet.mesh.rotation.set(0, 0, 0)
       if (this.planetLight) this.planetLight.position.copy(this.planet.mesh.position)
 
-      if (this.planet.heldForSec >= this.config.destabilizeHoldSec) {
+      if (!this.oneVOnePreview && this.planet.heldForSec >= this.config.destabilizeHoldSec) {
         this.handleDestabilizeTurnover(holder.team)
         return
       }
@@ -1038,6 +1175,7 @@ export class NullballGame implements GamePublicApi {
   }
 
   private updateSuns(dt: number) {
+    if (this.oneVOnePreview) return
     for (const s of this.suns) {
       if (!s.alive) continue
       if (s.holderId !== null) {
@@ -1147,11 +1285,22 @@ export class NullballGame implements GamePublicApi {
     this.message = 'Sun thrown.'
   }
 
-  private passPlanet(p: Player) {
+  private passPlanet(p: Player, preferredReceiverId?: number) {
     const teammates = this.players.filter((x) => x.team === p.team && x.id !== p.id)
     let best: Player | null = null
     let bestD = Infinity
+    if (preferredReceiverId !== undefined) {
+      const preferred = teammates.find((t) => t.id === preferredReceiverId) ?? null
+      if (preferred) {
+        const d = p.surfacePos.distanceTo(preferred.surfacePos)
+        if (d <= this.config.passRange) {
+          best = preferred
+          bestD = d
+        }
+      }
+    }
     for (const t of teammates) {
+      if (best) break
       const d = p.surfacePos.distanceTo(t.surfacePos)
       if (d < bestD) {
         bestD = d
@@ -1297,7 +1446,7 @@ export class NullballGame implements GamePublicApi {
     }
     if (this.planetLight) this.planetLight.position.copy(pos)
 
-    this.controlledPlayerId = receiver.id
+    if (receiver.team === 0) this.controlledPlayerId = receiver.id
     this.possessionTeam = receiver.team
     this.activeShot = null
     this.pendingPassTargetId = null
@@ -1307,8 +1456,8 @@ export class NullballGame implements GamePublicApi {
   private handleScore(teamScoring: TeamId) {
     this.score[teamScoring]++
     this.message = teamScoring === 0 ? 'Team A scores!' : 'Team B scores!'
-    // Offense-only playtest flow.
-    this.kickoffToTeam(0)
+    // Conceding team gets kickoff possession.
+    this.kickoffToTeam((teamScoring === 0 ? 1 : 0) as TeamId)
     this.possessionGauge01 = 0
   }
 
@@ -1338,24 +1487,12 @@ export class NullballGame implements GamePublicApi {
     const aPos = new THREE.Vector3().setFromMatrixPosition(this.goalA.matrixWorld)
     const bPos = new THREE.Vector3().setFromMatrixPosition(this.goalB.matrixWorld)
 
-    // Offense-only scoring target: enemy black hole only.
-    if (pos.distanceTo(bPos) < 1.15) {
-      if (!this.activeShot || this.activeShot.willScore) {
-        this.handleScore(0)
-        return
-      }
-      // If this shot was determined to miss, force a bounce out.
-      const out = new THREE.Vector3().subVectors(pos, bPos).normalize().multiplyScalar(12)
-      this.planet.vel.copy(out)
-      if (this.planetBody) this.planetBody.setLinvel({ x: out.x, y: out.y, z: out.z }, true)
-      this.activeShot = null
-    }
-
-    // Ignore own-goal score events for offense practice.
     if (pos.distanceTo(aPos) < 1.15) {
-      this.message = 'Own goal ignored in offense practice.'
-      this.kickoffToTeam(0)
-      this.possessionGauge01 = 0
+      this.handleScore(1)
+      return
+    }
+    if (pos.distanceTo(bPos) < 1.15) {
+      this.handleScore(0)
       return
     }
 
@@ -1394,7 +1531,7 @@ export class NullballGame implements GamePublicApi {
   private spawnPointOnFloor(team: TeamId, lane: number) {
     const lanes = [-this.arenaHalf.x * 0.45, 0, this.arenaHalf.x * 0.45]
     const x = lanes[Math.max(0, Math.min(2, lane))]
-    // Offense practice: Team A attacks -Z goal, so spawn on +Z side.
+    // Team A attacks -Z goal (goalB at -Z). Team B attacks +Z goal (goalA at +Z).
     const zBase = team === 0 ? this.arenaHalf.z * 0.45 : -this.arenaHalf.z * 0.45
     return new THREE.Vector3(x, this.floorY(), zBase + randRange(-1.2, 1.2))
   }
@@ -1403,8 +1540,15 @@ export class NullballGame implements GamePublicApi {
     return -this.arenaHalf.y + 0.25
   }
 
-  private offenseLaneAnchors(zCenter: number) {
-    // Relative to attacking the -Z goal.
+  private dampAngle(current: number, target: number, lambda: number, dt: number) {
+    let d = target - current
+    while (d > Math.PI) d -= Math.PI * 2
+    while (d < -Math.PI) d += Math.PI * 2
+    return current + d * (1 - Math.exp(-lambda * dt))
+  }
+
+  private laneAnchorsForTeam(zCenter: number) {
+    // Formation should follow the live ball-carrier z for both teams.
     const xL = this.arenaHalf.x * 0.45
     const z = clamp(zCenter, -this.arenaHalf.z * 0.75, this.arenaHalf.z * 0.75)
     return [
@@ -1414,35 +1558,194 @@ export class NullballGame implements GamePublicApi {
     ]
   }
 
-  private computeOffenseLaneTargets() {
+  private computeLaneTargetsForTeam(team: TeamId) {
     const targets = new Map<number, THREE.Vector3>()
-    const me = this.players[this.controlledPlayerId] ?? this.players[0]
+    const carrierId = this.planet.holderId
+    const carrier =
+      carrierId !== null && this.players[carrierId] && this.players[carrierId].team === team
+        ? this.players[carrierId]
+        : this.players.find((p) => p.team === team) ?? this.players[0]
 
     // Stable lane detection from X thresholds prevents rapid lane flip jitter.
     const laneThreshold = this.arenaHalf.x * 0.18
-    let meLane: 0 | 1 | 2 = this.controlledLane
-    if (me.surfacePos.x < -laneThreshold) meLane = 0
-    else if (me.surfacePos.x > laneThreshold) meLane = 2
-    else meLane = 1
-    this.controlledLane = meLane
-
+    let carrierLane: 0 | 1 | 2 = 1
+    if (carrier.surfacePos.x < -laneThreshold) carrierLane = 0
+    else if (carrier.surfacePos.x > laneThreshold) carrierLane = 2
+    else carrierLane = 1
     // Formation moves up/down court with ball-carrier.
-    const anchors = this.offenseLaneAnchors(me.surfacePos.z)
+    const anchors = this.laneAnchorsForTeam(carrier.surfacePos.z)
 
-    const remaining = [0, 1, 2].filter((i) => i !== meLane)
-    const bots = this.players.filter((p) => p.id !== this.controlledPlayerId)
+    const remaining = [0, 1, 2].filter((i) => i !== carrierLane)
+    const teamPlayers = this.players.filter((p) => p.team === team)
+    const others = teamPlayers.filter((p) => p.id !== carrier.id)
 
-    if (bots.length === 1) {
-      targets.set(bots[0].id, anchors[remaining[0]])
+    if (others.length === 1) {
+      targets.set(others[0].id, anchors[remaining[0]])
       return targets
     }
-    if (bots.length >= 2) {
+    if (others.length >= 2) {
       // Stable assignment by id order to avoid oscillation.
-      const sortedBots = [...bots].sort((a, b) => a.id - b.id)
-      targets.set(sortedBots[0].id, anchors[remaining[0]])
-      targets.set(sortedBots[1].id, anchors[remaining[1]])
+      const sorted = [...others].sort((a, b) => a.id - b.id)
+      targets.set(sorted[0].id, anchors[remaining[0]])
+      targets.set(sorted[1].id, anchors[remaining[1]])
     }
     return targets
+  }
+
+  private enemyBallLogic() {
+    // If enemy holds ball, prioritize advancing + shooting.
+    // Passing is a tool for pressure relief / better position / anti-destabilize.
+    if (this.planet.holderId === null) return
+    const holder = this.players[this.planet.holderId]
+    if (!holder || holder.team !== 1) return
+
+    const goalPos = new THREE.Vector3().setFromMatrixPosition(this.goalA.matrixWorld) // Team B scores on +Z
+    const distToGoal = holder.surfacePos.distanceTo(goalPos)
+    const nearestDef = this.nearestOpponentDistance(holder, 0)
+    const openness01 = clamp((nearestDef - 2.5) / 5.5, 0, 1)
+    const range01 = clamp(1 - distToGoal / 16.5, 0, 1)
+    const late01 = clamp((30 - this.timeLeftSec) / 30, 0, 1)
+    const shotConfidence = this.possessionGauge01 * 0.56 + openness01 * 0.22 + range01 * 0.18 + late01 * 0.12
+
+    // Shoot if risk profile is acceptable from current position.
+    if (this.enemyShootCooldownSec <= 0) {
+      const shouldShoot =
+        (shotConfidence >= 0.66 && distToGoal < 14.5) ||
+        (this.timeLeftSec < 16 && this.possessionGauge01 >= 0.5 && distToGoal < 12.5)
+      if (shouldShoot) {
+        this.enemyShootCooldownSec = 2.2
+        this.shootPlanet(holder, new THREE.Vector3(0, 0, 1))
+        return
+      }
+    }
+
+    if (this.oneVOnePreview) return
+
+    const underPressure = nearestDef < 3.1
+    const destabilizeRisk = this.planet.heldForSec > this.config.destabilizeHoldSec * 0.68
+    const emergencyDestabilize = this.planet.heldForSec > this.config.destabilizeHoldSec * 0.9
+
+    // Hard fail-safe: near destabilization, force immediate action.
+    if (emergencyDestabilize) {
+      if (this.enemyShootCooldownSec <= 0 && distToGoal < 15.5 && this.possessionGauge01 >= 0.35) {
+        this.enemyShootCooldownSec = 1.0
+        this.shootPlanet(holder, new THREE.Vector3(0, 0, 1))
+        return
+      }
+      if (this.enemyPassCooldownSec <= 0) {
+        const emergencyMate = this.chooseEnemyPassTarget(holder, true, true)
+        if (emergencyMate) {
+          this.enemyPassCooldownSec = 0.45
+          this.passPlanet(holder, emergencyMate.id)
+          return
+        }
+      }
+    }
+
+    // No pressure + no destabilize danger: keep driving up court, do not spam passes.
+    if (!underPressure && !destabilizeRisk) return
+
+    if (this.enemyPassCooldownSec > 0) return
+
+    const mate = this.chooseEnemyPassTarget(holder, underPressure, false)
+    if (!mate) return
+
+    this.enemyPassCooldownSec = 1.2
+    this.passPlanet(holder, mate.id)
+  }
+
+  private stepEnemyCarrier(p: Player, dt: number) {
+    // Drive up-court toward +Z goal while staying roughly in a lane.
+    const goalPos = new THREE.Vector3().setFromMatrixPosition(this.goalA.matrixWorld)
+    const laneThreshold = this.arenaHalf.x * 0.18
+    let lane: 0 | 1 | 2 = 1
+    if (p.surfacePos.x < -laneThreshold) lane = 0
+    else if (p.surfacePos.x > laneThreshold) lane = 2
+    const xL = this.arenaHalf.x * 0.45
+    const laneX = lane === 0 ? -xL : lane === 2 ? xL : 0
+
+    // Advance toward goal but don't camp inside the hole.
+    const desiredZ = Math.min(goalPos.z - 2.5, p.surfacePos.z + 6.0)
+    const target = new THREE.Vector3(laneX, this.floorY(), clamp(desiredZ, -this.arenaHalf.z * 0.75, this.arenaHalf.z * 0.82))
+    this.stepBot(p, dt, target)
+  }
+
+  private nearestOpponentDistance(p: Player, opponentTeam: TeamId) {
+    let best = Infinity
+    for (const o of this.players) {
+      if (o.team !== opponentTeam) continue
+      const d = p.surfacePos.distanceTo(o.surfacePos)
+      if (d < best) best = d
+    }
+    return best
+  }
+
+  private computeManMarks(defTeam: TeamId, offTeam: TeamId) {
+    // Simple man-to-man: sort each team by X (left/mid/right) and pair by index.
+    const defs = this.players.filter((p) => p.team === defTeam).sort((a, b) => a.surfacePos.x - b.surfacePos.x)
+    const offs = this.players.filter((p) => p.team === offTeam).sort((a, b) => a.surfacePos.x - b.surfacePos.x)
+    const marks = new Map<number, number>()
+    const n = Math.min(defs.length, offs.length)
+    for (let i = 0; i < n; i++) {
+      marks.set(defs[i].id, offs[i].id)
+    }
+    return marks
+  }
+
+  private findDefenderForOffender(marks: Map<number, number>, offenderId: number) {
+    for (const [defId, offId] of marks.entries()) {
+      if (offId === offenderId) return defId
+    }
+    return null
+  }
+
+  private computeGuardTarget(offender: Player, defender: Player) {
+    return this.computeGuardTargetToGoal(offender, defender, this.goalA)
+  }
+
+  private computeGuardTargetToGoal(offender: Player, defender: Player, goal: THREE.Object3D) {
+    const goalPos = new THREE.Vector3().setFromMatrixPosition(goal.matrixWorld)
+    const dirToGoal = new THREE.Vector3().subVectors(goalPos, offender.surfacePos)
+    dirToGoal.y = 0
+    if (dirToGoal.lengthSq() < 1e-6) dirToGoal.set(0, 0, 1)
+    dirToGoal.normalize()
+    const spacing = defender.id % 2 === 0 ? -0.65 : 0.65
+    const lateral = new THREE.Vector3(-dirToGoal.z, 0, dirToGoal.x).multiplyScalar(spacing)
+    const target = new THREE.Vector3()
+      .copy(offender.surfacePos)
+      .addScaledVector(dirToGoal, 1.9)
+      .add(lateral)
+    target.y = this.floorY()
+    target.x = clamp(target.x, -this.arenaHalf.x + 0.8, this.arenaHalf.x - 0.8)
+    target.z = clamp(target.z, -this.arenaHalf.z + 0.8, this.arenaHalf.z - 0.8)
+    return target
+  }
+
+  private chooseEnemyPassTarget(holder: Player, underPressure: boolean, allowBackward: boolean) {
+    const mates = this.players.filter((p) => p.team === 1 && p.id !== holder.id)
+    let bestMate: Player | null = null
+    let bestScore = -Infinity
+    for (const m of mates) {
+      const passDist = holder.surfacePos.distanceTo(m.surfacePos)
+      if (passDist < 3 || passDist > 14) continue
+      const zGain = m.surfacePos.z - holder.surfacePos.z
+      const mateOpen = this.nearestOpponentDistance(m, 0)
+      const laneSpread = Math.abs(m.surfacePos.x - holder.surfacePos.x)
+      // If not under pressure, only pass to teammates that actually advance play.
+      if (!allowBackward && !underPressure && zGain < 1.5) continue
+
+      const score =
+        zGain * 1.15 +
+        mateOpen * 0.28 +
+        laneSpread * 0.18 -
+        passDist * 0.07 +
+        (underPressure ? 0.7 : 0)
+      if (score > bestScore) {
+        bestScore = score
+        bestMate = m
+      }
+    }
+    return bestMate
   }
 
   // Rounded box SDF helpers (Rocket League–like arena with spherical edges)
